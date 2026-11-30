@@ -2,6 +2,7 @@
 #include <string_view>
 #include <format>
 #include <cstdint>
+#include <windows.h>
 
 namespace mod::logger {
 
@@ -13,7 +14,7 @@ enum class Level : int {
     Off = 4
 };
 
-void init(std::string_view filename = "mixed_input_fix.log");
+void init(HMODULE self_module = nullptr, std::string_view filename = "mixed_input_fix.log");
 void close();
 void log(Level level, std::string_view message);
 

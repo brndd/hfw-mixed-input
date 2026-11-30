@@ -3,6 +3,6 @@
 
 namespace mod::proxy {
 
-bool init();
+bool init(HMODULE self_module);
 
 } // namespace mod::proxy

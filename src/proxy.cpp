@@ -1,6 +1,9 @@
 #include "proxy.hpp"
 #include "logger.hpp"
 #include <string>
+#include <algorithm>
+#include <cctype>
+#include <cstring>
 
 namespace mod::proxy {
 
@@ -24,14 +27,30 @@ FORWARD_FUNC(VerLanguageNameW)
 FORWARD_FUNC(VerQueryValueA)
 FORWARD_FUNC(VerQueryValueW)
 
-bool init() {
+bool init(HMODULE self_module) {
+    char self_path[MAX_PATH] = {};
+    DWORD self_len = GetModuleFileNameA(self_module, self_path, MAX_PATH);
+    std::string filename;
+    if (self_len > 0 && self_len < MAX_PATH) {
+        std::string full(self_path, self_len);
+        auto slash = full.find_last_of("\\/");
+        filename = (slash == std::string::npos) ? full : full.substr(slash + 1);
+        std::transform(filename.begin(), filename.end(), filename.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    }
+
+    if (filename != "version.dll") {
+        logger::info("Loaded as plugin '{}' (standalone plugin mode; version.dll proxy forwarding skipped)", filename);
+        return true;
+    }
+
     char sys_path[MAX_PATH] = {};
     UINT len = GetSystemDirectoryA(sys_path, MAX_PATH);
     if (len == 0 || len >= MAX_PATH - 16) {
         logger::error("Failed to get system directory!");
         return false;
     }
-    strcat(sys_path, "\\version.dll");
+    std::strcat(sys_path, "\\version.dll");
 
     HMODULE real_dll = LoadLibraryA(sys_path);
     if (!real_dll) {
@@ -69,6 +88,11 @@ bool init() {
 using namespace mod::proxy;
 
 extern "C" {
+
+// Entry point recognized by DecimaLoader / winmm.dll for plugins\*.dll
+__declspec(dllexport) void plugin_initialize(void* callbacks) {
+    (void)callbacks;
+}
 
 __declspec(dllexport) BOOL WINAPI Proxy_GetFileVersionInfoA(LPCSTR lptstrFilename, DWORD dwHandle, DWORD dwLen, LPVOID lpData) {
     if (!o_GetFileVersionInfoA) return FALSE;
