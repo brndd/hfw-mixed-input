@@ -1,5 +1,6 @@
-LIBRARY version.dll
+LIBRARY version
 EXPORTS
+    plugin_initialize
     GetFileVersionInfoA = Proxy_GetFileVersionInfoA
     GetFileVersionInfoByHandle = Proxy_GetFileVersionInfoByHandle
     GetFileVersionInfoExA = Proxy_GetFileVersionInfoExA

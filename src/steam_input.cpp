@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <array>
 #include <cstring>
+#include <string>
 
 namespace mod::steam {
 
@@ -56,6 +57,10 @@ enum ContextFlags : uint32_t {
 };
 static uint32_t g_menu_context_mask = CTX_MENU;
 
+bool is_in_menu() {
+    return (g_menu_context_mask & CTX_MENU) != 0;
+}
+
 bool is_photo_mode() {
     return (g_menu_context_mask & CTX_PHOTO_MODE) != 0;
 }
@@ -91,20 +96,16 @@ static void apply_manifest_path(void* pSteamInput) {
     if (!pSteamInput) return;
     resolve_steam_api();
     if (fn_SetInputActionManifestFilePath) {
-        char manifest_path[MAX_PATH] = {0};
-        DWORD len = GetModuleFileNameA(GetModuleHandleA(nullptr), manifest_path, MAX_PATH);
-        if (len > 0) {
-            char* last_slash = strrchr(manifest_path, '\\');
-            if (!last_slash) last_slash = strrchr(manifest_path, '/');
-            if (last_slash) {
-                *(last_slash + 1) = '\0';
-                strcat(manifest_path, "steam_input_manifest.vdf");
-                bool set_res = fn_SetInputActionManifestFilePath(pSteamInput, manifest_path);
+        auto exe_dir = config::get_exe_dir();
+        if (!exe_dir.empty()) {
+            std::string manifest_path = exe_dir + "\\steam_input_manifest.vdf";
+            if (GetFileAttributesA(manifest_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                bool set_res = fn_SetInputActionManifestFilePath(pSteamInput, manifest_path.c_str());
                 logger::info("[SIAPI] SetInputActionManifestFilePath(\"{}\") -> {}", manifest_path, set_res);
-                return;
+            } else {
+                logger::warn("[SIAPI] steam_input_manifest.vdf not found at '{}'; keeping default Steam Input manifest", manifest_path);
             }
         }
-        fn_SetInputActionManifestFilePath(pSteamInput, "steam_input_manifest.vdf");
     }
 }
 
@@ -129,14 +130,11 @@ static void resolve_action_handles() {
                      g_hInGame, g_hMenu, g_hWeaponWheel, g_hSteamTouchPad);
 
         if (config::g_config.mode == config::InputMode::Siapi && !g_hSteamTouchPad) {
-            logger::error("Failed to resolve 'SteamTouchPad' analog action handle in SIAPI mode. Trackpad look will not function. Ensure steam_input_manifest.vdf is installed in the game directory.");
+            logger::error("Failed to resolve 'SteamTouchPad' analog action handle in SIAPI mode. Ensure steam_input_manifest.vdf is installed in the game directory.");
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// Native Decima SteamInput::Init Interception (0x1400895CD)
-// ---------------------------------------------------------------------------
 static safetyhook::MidHook g_hook_steam_init;
 
 static void midhook_decima_steam_input_init(safetyhook::Context& ctx) {
@@ -146,6 +144,11 @@ static void midhook_decima_steam_input_init(safetyhook::Context& ctx) {
 }
 
 bool init() {
+    if (config::g_config.mode != config::InputMode::Siapi) {
+        logger::debug("RawMouse/Mixed mode active: skipping custom SIAPI manifest override so native XInput & Steam Input remain untouched.");
+        return true;
+    }
+
     HMODULE main_module = GetModuleHandleA(nullptr);
     if (!main_module) return false;
 
@@ -155,7 +158,6 @@ bool init() {
     }
     if (!text_region) return false;
 
-    // Pattern for Decima's SteamInput::Init in FUN_140089390 (0x1400895CD)
     const char* sig_init = "48 8B 01 B2 01 FF 10 0F B6 D8 C6 05 ?? ?? ?? ?? 01 48 8D 05";
     uint8_t* match = scanner::scan(*text_region, sig_init);
     if (match) {
@@ -176,6 +178,7 @@ bool get_touchpad_delta(float* out_x, float* out_y) {
     if (out_x) *out_x = 0.0f;
     if (out_y) *out_y = 0.0f;
 
+    if (config::g_config.mode != config::InputMode::Siapi) return false;
     if (!g_siapi_ready || !g_pSteamInput) return false;
     if (!g_hSteamTouchPad) {
         resolve_action_handles();
@@ -205,13 +208,32 @@ static bool calculate_in_menu_state(uint32_t mask) {
         return (mask & (CTX_MENU | CTX_LETTERBOX | CTX_CINEMATIC | CTX_DIALOG)) != 0
                && !(mask & CTX_PHOTO_MODE);
     } else {
-        // In legacy (RawMouse) mode, Photo Mode is kept using MenuControls
         return (mask & (CTX_MENU | CTX_LETTERBOX | CTX_CINEMATIC | CTX_DIALOG | CTX_PHOTO_MODE)) != 0;
     }
 }
 
 void on_context_change(std::string_view context_name, bool enabled) {
     if (context_name.empty()) return;
+
+    // Always track menu / photo-mode context flags regardless of whether SIAPI is active
+    uint32_t flag = 0;
+    if (context_name == "Menu") flag = CTX_MENU;
+    else if (context_name == "LetterboxedCinematic") flag = CTX_LETTERBOX;
+    else if (context_name == "Cinematic") flag = CTX_CINEMATIC;
+    else if (context_name == "DialogChoice") flag = CTX_DIALOG;
+    else if (context_name == "Photo Mode") flag = CTX_PHOTO_MODE;
+    else if (context_name == "Photo Mode Hide Cursor") flag = CTX_PHOTO_MODE_RMB;
+
+    bool was_in_menu = calculate_in_menu_state(g_menu_context_mask);
+    if (flag) {
+        if (enabled) {
+            g_menu_context_mask |= flag;
+        } else {
+            g_menu_context_mask &= ~flag;
+        }
+    }
+    bool now_in_menu = calculate_in_menu_state(g_menu_context_mask);
+
     if (!g_siapi_ready || !g_pSteamInput) return;
 
     if (!g_hMenu || !g_hInGame) {
@@ -223,7 +245,6 @@ void on_context_change(std::string_view context_name, bool enabled) {
     std::array<InputHandle_t, 16> controllers{};
     int count = fn_GetConnectedControllers(g_pSteamInput, controllers.data());
 
-    // 1. Weapon Wheel: Action Set Layer Toggle
     if (context_name == "WeaponWheel" && g_hWeaponWheel) {
         if (count > 0) {
             for (int i = 0; i < count; ++i) {
@@ -239,31 +260,14 @@ void on_context_change(std::string_view context_name, bool enabled) {
         return;
     }
 
-    // 2. Menu/Cinematic/Dialogue/Photo Mode: Action Set Switch
-    uint32_t flag = 0;
-    if (context_name == "Menu") flag = CTX_MENU;
-    else if (context_name == "LetterboxedCinematic") flag = CTX_LETTERBOX;
-    else if (context_name == "Cinematic") flag = CTX_CINEMATIC;
-    else if (context_name == "DialogChoice") flag = CTX_DIALOG;
-    else if (context_name == "Photo Mode") flag = CTX_PHOTO_MODE;
-    else if (context_name == "Photo Mode Hide Cursor") flag = CTX_PHOTO_MODE_RMB;
-
     if (flag) {
-        bool was_in_menu = calculate_in_menu_state(g_menu_context_mask);
-        if (enabled) {
-            g_menu_context_mask |= flag;
-        } else {
-            g_menu_context_mask &= ~flag;
-        }
-        bool is_in_menu = calculate_in_menu_state(g_menu_context_mask);
-
-        if (was_in_menu != is_in_menu && count > 0) {
+        if (was_in_menu != now_in_menu && count > 0) {
             for (int i = 0; i < count; ++i) {
-                if (is_in_menu && g_hMenu) {
+                if (now_in_menu && g_hMenu) {
                     fn_ActivateActionSet(g_pSteamInput, controllers[i], g_hMenu);
                     logger::debug("[SIAPI] Controller {}: Switched to MenuControls ({:#x}) [trigger: {}, mask: {:#x}]",
                                   i, g_hMenu, context_name, g_menu_context_mask);
-                } else if (!is_in_menu && g_hInGame) {
+                } else if (!now_in_menu && g_hInGame) {
                     fn_ActivateActionSet(g_pSteamInput, controllers[i], g_hInGame);
                     logger::debug("[SIAPI] Controller {}: Restored InGameControls ({:#x}) [trigger: {}, mask: {:#x}]",
                                   i, g_hInGame, context_name, g_menu_context_mask);
@@ -273,10 +277,8 @@ void on_context_change(std::string_view context_name, bool enabled) {
         return;
     }
 
-    // 3. GamepadActive: Decima just initialized/unlocked the Gamepad subsystem
     if (context_name == "GamepadActive" && enabled) {
-        bool is_in_menu = calculate_in_menu_state(g_menu_context_mask);
-        if (is_in_menu && g_hMenu && count > 0) {
+        if (now_in_menu && g_hMenu && count > 0) {
             for (int i = 0; i < count; ++i) {
                 fn_ActivateActionSet(g_pSteamInput, controllers[i], g_hMenu);
                 logger::debug("[SIAPI] Controller {}: Re-applied MenuControls on GamepadActive ({:#x})",
